@@ -60,3 +60,10 @@ Detail: [HAOS_LOGIN.md](HAOS_LOGIN.md)
 - `6` — nové návrhy cez default provider
 - `6 gemini` — nové návrhy cez Gemini
 - `6 gpt` — nové návrhy cez OpenAI
+
+## Troubleshooting: správy v Badoo, ale nie v Discorde
+
+1. Over `poll_enabled=true` a `/health` (`logged_in`).
+2. `POST /debug/poll` — log by mal ukázať `preview_changes` / `new`.
+3. Ak boli správy **natrvalo** prepásnuté starším bugom (preview zapísané pri neznámej bubline), zmaž `/data/.conversation_previews.json` v Badoo add-one a reštartuj — bootstrap znova overí neprečítané a pošle ich do Discordu.
+4. Manuálne: `POST /debug/push-discord` s `{"sender":"Meno"}`.

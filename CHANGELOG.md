@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.41] / Badoo [1.1.11] - 2026-12-07
+
+### Fixed
+- Badoo → Discord: nové správy sa niekedy **stratili** — keď chat ešte nemal
+  načítané bubliny / smer bol neznámy, poller to bral ako „naša správa“ a
+  **natrvalo** zapísal nový preview do cache. Teraz sa cache posunie len pri
+  istom „out“ bubble; inak sa retryuje.
+- Detekcia smeru bublín: tokenizácia class (nie substring `in`/`out`), geometria
+  voči chat panelu (nie `window.innerWidth`), filter vnorených DOM node.
+- Voice preview v inboxe (samotné `0:42`) sa už nevyprázdni time-stripom.
+- `/api/badoo/incoming` znova forwarduje `message_type` / audio payload (prepis).
+- Discord Kontext: späť jedna primárna bublina (bez zlepeného staršieho quote).
+
 ## [1.2.40] / Badoo [1.1.10] / Tinder [1.2.22] - 2026-11-18
 
 ### Fixed
