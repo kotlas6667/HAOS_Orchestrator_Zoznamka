@@ -118,7 +118,11 @@ function inboxRowFromItem(el) {
     }
     const msgEl = el.querySelector('[data-qa="csms-connections-item__message"], .csms-connections-item__message');
     let preview = msgEl ? (msgEl.innerText || msgEl.textContent || '').trim() : '';
+    // Strip trailing clock time ("14:32"), but keep duration-only voice previews ("0:42").
+    const rawPreview = preview;
+    const durationOnly = /^\d{1,2}:\d{2}$/.test(rawPreview);
     preview = preview.replace(/\b\d{1,2}:\d{2}\b\s*$/, '').trim();
+    if (!preview && durationOnly) preview = rawPreview;
     if (/^\d{1,2}$/.test(preview) || isJunkName(preview)) preview = '';
 
     const openBtn = el.querySelector('button[data-qa="connections-item-content"], .csms-connections-item__user');
@@ -678,6 +682,12 @@ class BadooClient:
         raise RuntimeError(f"Badoo conversation not found in connections: {cid}")
 
     def _wait_for_chat_messages(self, timeout: float | None = None) -> None:
+        """Wait until the open chat shows message bubbles (not just the composer).
+
+        Returning early on composer-alone raced ahead of bubble hydration and made
+        ``_last_message_is_received`` see an empty chat — which used to permanently
+        drop Discord notifies when the preview cache advanced.
+        """
         deadline = time.time() + (timeout if timeout is not None else settings.wait_timeout_sec)
         while time.time() < deadline:
             self._dismiss_popups()
@@ -694,13 +704,6 @@ class BadooClient:
             if int(count or 0) > 0:
                 self._settle(0.5)
                 return
-            # Composer present = chat open even if empty
-            if self.driver.execute_script(
-                "return !!document.querySelector("
-                "'#chat-composer-input-message, [data-qa=\"messenger-chat-input\"], "
-                "textarea[placeholder*=\"message\" i], [contenteditable=\"true\"]');"
-            ):
-                return
             time.sleep(self._poll_interval())
 
     def _iter_chat_bubbles(self) -> list[Any]:
@@ -714,8 +717,30 @@ class BadooClient:
         ):
             bubbles = self.driver.find_elements(By.CSS_SELECTOR, css)
             if bubbles:
-                return bubbles
+                # Broad selectors can match nested quote/preview nodes inside a
+                # real bubble — keep only outermost elements so we don't treat
+                # an old quoted line as the "last" message.
+                return self._outermost_elements(bubbles)
         return []
+
+    def _outermost_elements(self, elements: list[Any]) -> list[Any]:
+        if len(elements) <= 1:
+            return list(elements)
+        try:
+            filtered = self.driver.execute_script(
+                """
+                const nodes = Array.from(arguments[0]);
+                return nodes.filter(el =>
+                  !nodes.some(other => other !== el && other.contains(el))
+                );
+                """,
+                elements,
+            )
+            if filtered:
+                return list(filtered)
+        except Exception:  # noqa: BLE001
+            pass
+        return list(elements)
 
     def _bubble_direction(self, bubble) -> str:
         try:
@@ -731,23 +756,35 @@ class BadooClient:
         except Exception:  # noqa: BLE001
             pass
         try:
+            # Tokenize class names — substring checks like `"in" in cls` false-match
+            # words such as "container" / "without" / "shown".
             cls = (bubble.get_attribute("class") or "").lower()
-            if any(x in cls for x in ("out", "sent", "self", "own")):
+            tokens = {t for t in re.split(r"[^a-z0-9]+", cls) if t}
+            if tokens & {"out", "outgoing", "sent", "self", "own", "me"}:
                 return "out"
-            if any(x in cls for x in ("in", "received", "other")):
+            if tokens & {"in", "incoming", "received", "other", "them"}:
                 return "in"
         except Exception:  # noqa: BLE001
             pass
         try:
-            mid = self.driver.execute_script(
+            # Compare against the chat panel, not the full window — Badoo chat sits
+            # on the right half, so window-center geometry marks every bubble "out".
+            mid, panel_left, panel_right = self.driver.execute_script(
                 """
-                const r = arguments[0].getBoundingClientRect();
-                return r.left + r.width / 2;
+                const el = arguments[0];
+                const r = el.getBoundingClientRect();
+                const mid = r.left + r.width / 2;
+                const panel = el.closest(
+                  '.csms-chat-messages, [class*="chat-messages"], [data-qa*="chat"], '
+                  + '[class*="messenger"], main, [role="main"]'
+                ) || document.body;
+                const pr = panel.getBoundingClientRect();
+                return [mid, pr.left, pr.right];
                 """,
                 bubble,
             )
-            width = self.driver.execute_script("return window.innerWidth;") or 1366
-            return "out" if float(mid) > float(width) / 2 else "in"
+            center = (float(panel_left) + float(panel_right)) / 2.0
+            return "out" if float(mid) > center else "in"
         except Exception:  # noqa: BLE001
             return ""
 
@@ -756,11 +793,19 @@ class BadooClient:
             text = self.driver.execute_script(
                 """
                 const el = arguments[0];
-                const preferred = el.querySelector(
-                  '.csms-chat-message-content-text__message, [data-qa-message-content-type="text"], [dir="auto"]'
+                const specific = el.querySelector(
+                  '.csms-chat-message-content-text__message, [data-qa-message-content-type="text"]'
                 );
-                const raw = (preferred && preferred.innerText) || el.innerText || '';
-                return (raw || '').trim();
+                if (specific) {
+                  return (specific.innerText || specific.textContent || '').trim();
+                }
+                // [dir=auto] often matches quote + body; prefer the last text node
+                // so a reply-quote of an older message is not glued under Kontext.
+                const dirs = Array.from(el.querySelectorAll('[dir="auto"]'))
+                  .map(n => (n.innerText || n.textContent || '').trim())
+                  .filter(Boolean);
+                if (dirs.length) return dirs[dirs.length - 1];
+                return (el.innerText || '').trim();
                 """,
                 bubble,
             )
@@ -900,62 +945,91 @@ class BadooClient:
     def _latest_received_message(self) -> str:
         return self._latest_received_message_payload().get("message", "")
 
-    def _latest_received_message_payload(self) -> dict[str, str]:
+    @staticmethod
+    def _payload_from_bubble(payload: dict[str, Any]) -> dict[str, str]:
+        text = str(payload.get("text") or "").strip()
+        message_type = "audio" if payload.get("type") == "audio" else "text"
+        return {
+            "message": text,
+            "message_type": message_type,
+            "audio_base64": str(payload.get("audio_base64") or "") if message_type == "audio" else "",
+            "audio_content_type": (
+                str(payload.get("audio_content_type") or "") if message_type == "audio" else ""
+            ),
+        }
+
+    @staticmethod
+    def _text_matches_preview(text: str, preview: str) -> bool:
+        msg = (text or "").strip()
+        prev = (preview or "").strip()
+        if not msg or not prev:
+            return False
+        if msg == prev:
+            return True
+        if prev.startswith(msg[:80]) or msg.startswith(prev[:80]):
+            return True
+        return prev in msg or msg in prev
+
+    def _latest_received_message_payload(self, preview: str = "") -> dict[str, str]:
+        """Return a single received bubble for Discord / routing.
+
+        Badoo uses one DOM node per message. Joining consecutive incoming bubbles
+        glued an older leftover into Discord "Posledná odpoveď". Prefer the bubble
+        that matches the inbox preview; otherwise the newest one.
+        """
         bubbles = self._iter_chat_bubbles()
-        parts: list[str] = []
-        last_type = "text"
-        audio_base64 = ""
-        audio_content_type = ""
+        consecutive: list[dict[str, str]] = []
         for bubble in reversed(bubbles):
             if not self._is_received_bubble(bubble):
-                if parts:
+                if consecutive:
                     break
                 continue
             payload = self._bubble_message_payload(bubble)
             text = str(payload.get("text") or "").strip()
-            if text:
-                if payload.get("type") == "audio":
-                    last_type = "audio"
-                    if not audio_base64 and payload.get("audio_base64"):
-                        audio_base64 = str(payload.get("audio_base64") or "")
-                    if not audio_content_type and payload.get("audio_content_type"):
-                        audio_content_type = str(payload.get("audio_content_type") or "")
-                parts.append(text)
-        if not parts:
+            if not text:
+                continue
+            consecutive.append(self._payload_from_bubble(payload))
+
+        if not consecutive:
             return {"message": "", "message_type": "text", "audio_base64": "", "audio_content_type": ""}
-        parts.reverse()
-        return {
-            "message": "\n\n".join(parts).strip(),
-            "message_type": last_type,
-            "audio_base64": audio_base64,
-            "audio_content_type": audio_content_type,
-        }
+
+        # consecutive is newest-first from the reversed walk
+        if preview.strip() and len(consecutive) > 1:
+            for item in consecutive:
+                if self._text_matches_preview(item["message"], preview):
+                    return item
+        return consecutive[0]
 
     def _latest_sent_message(self) -> str:
+        """Return only the newest sent bubble (one Badoo message = one node)."""
         bubbles = self._iter_chat_bubbles()
-        parts: list[str] = []
         for bubble in reversed(bubbles):
             if self._is_received_bubble(bubble):
-                if parts:
-                    break
                 continue
             if not self._is_sent_bubble(bubble):
-                if parts:
-                    break
                 continue
             text = self._bubble_text(bubble)
             if text:
-                parts.append(text)
-        if not parts:
-            return ""
-        parts.reverse()
-        return "\n\n".join(parts).strip()
+                return text
+        return ""
+
+    def _last_directional_bubble(self) -> tuple[Any | None, str]:
+        """Return the last bubble with a known in/out direction (skip junk nodes)."""
+        bubbles = self._iter_chat_bubbles()
+        for bubble in reversed(bubbles):
+            direction = self._bubble_direction(bubble)
+            if direction in {"in", "out"}:
+                return bubble, direction
+        return None, ""
 
     def _last_message_is_received(self) -> bool:
-        bubbles = self._iter_chat_bubbles()
-        if not bubbles:
-            return False
-        return self._is_received_bubble(bubbles[-1])
+        _, direction = self._last_directional_bubble()
+        return direction == "in"
+
+    def _last_message_is_sent(self) -> bool:
+        """True only when we are sure the last bubble is ours (not merely 'not in')."""
+        _, direction = self._last_directional_bubble()
+        return direction == "out"
 
     def _extract_chat_history(self, *, max_messages: int = 24) -> list[dict[str, str]]:
         history: list[dict[str, str]] = []
@@ -1060,33 +1134,42 @@ class BadooClient:
             previous_preview = preview_cache.get(match_id)
 
             if seeding:
-                if not self._preview_looks_sent_by_me(preview):
-                    try:
-                        self._open_conversation(match_id)
-                        if self._last_message_is_received():
-                            latest_payload = self._latest_received_message_payload()
-                            message_text = latest_payload.get("message") or preview
-                            if message_text:
-                                results.append(
-                                    self._build_message_result(
-                                        match_id,
-                                        sender,
-                                        message_text,
-                                        preview,
-                                        message_type=str(latest_payload.get("message_type") or "text"),
-                                        audio_base64=str(latest_payload.get("audio_base64") or ""),
-                                        audio_content_type=str(latest_payload.get("audio_content_type") or ""),
-                                    )
+                if self._preview_looks_sent_by_me(preview):
+                    updated_threads[match_id] = preview
+                    continue
+                try:
+                    self._open_conversation(match_id)
+                    if self._last_message_is_received():
+                        latest_payload = self._latest_received_message_payload(preview=preview)
+                        message_text = latest_payload.get("message") or preview
+                        if message_text:
+                            results.append(
+                                self._build_message_result(
+                                    match_id,
+                                    sender,
+                                    message_text,
+                                    preview,
+                                    message_type=str(latest_payload.get("message_type") or "text"),
+                                    audio_base64=str(latest_payload.get("audio_base64") or ""),
+                                    audio_content_type=str(latest_payload.get("audio_content_type") or ""),
                                 )
-                                print(
-                                    f"[badoo_bot] Bootstrap unread from {sender} "
-                                    f"(preview seed + verify)"
-                                )
-                                continue
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"[badoo_bot] bootstrap verify skip {match_id}: {exc}")
-                updated_threads[match_id] = preview
-                continue
+                            )
+                            print(
+                                f"[badoo_bot] Bootstrap unread from {sender} "
+                                f"(preview seed + verify)"
+                            )
+                            continue
+                    if self._last_message_is_sent():
+                        updated_threads[match_id] = preview
+                        continue
+                    # Unknown direction / empty chat — do not seed; retry next poll.
+                    print(
+                        f"[badoo_bot] Bootstrap defer (unknown last bubble): {sender}"
+                    )
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[badoo_bot] bootstrap verify skip {match_id}: {exc}")
+                    continue
 
             if previous_preview == preview:
                 continue
@@ -1100,12 +1183,21 @@ class BadooClient:
 
             try:
                 self._open_conversation(match_id)
-                if not self._last_message_is_received():
+                if self._last_message_is_sent():
+                    # Only advance cache when we are sure the last bubble is ours.
                     updated_threads[match_id] = preview
                     print(f"[badoo_bot] Preview changed but last bubble is ours: {sender}")
                     continue
+                if not self._last_message_is_received():
+                    # Empty chat or unknown direction — keep old preview and retry.
+                    # Advancing here used to permanently drop Discord notifications.
+                    print(
+                        f"[badoo_bot] Preview changed but last bubble unknown "
+                        f"(will retry): {sender}"
+                    )
+                    continue
 
-                latest_payload = self._latest_received_message_payload()
+                latest_payload = self._latest_received_message_payload(preview=preview)
                 message_text = latest_payload.get("message") or preview
                 if not message_text:
                     continue
