@@ -682,6 +682,12 @@ class BadooClient:
         raise RuntimeError(f"Badoo conversation not found in connections: {cid}")
 
     def _wait_for_chat_messages(self, timeout: float | None = None) -> None:
+        """Wait until the open chat shows message bubbles (not just the composer).
+
+        Returning early on composer-alone raced ahead of bubble hydration and made
+        ``_last_message_is_received`` see an empty chat — which used to permanently
+        drop Discord notifies when the preview cache advanced.
+        """
         deadline = time.time() + (timeout if timeout is not None else settings.wait_timeout_sec)
         while time.time() < deadline:
             self._dismiss_popups()
@@ -697,13 +703,6 @@ class BadooClient:
             )
             if int(count or 0) > 0:
                 self._settle(0.5)
-                return
-            # Composer present = chat open even if empty
-            if self.driver.execute_script(
-                "return !!document.querySelector("
-                "'#chat-composer-input-message, [data-qa=\"messenger-chat-input\"], "
-                "textarea[placeholder*=\"message\" i], [contenteditable=\"true\"]');"
-            ):
                 return
             time.sleep(self._poll_interval())
 

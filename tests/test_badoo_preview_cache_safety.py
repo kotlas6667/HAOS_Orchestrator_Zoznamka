@@ -81,6 +81,32 @@ class BadooPreviewCacheSafetyTests(unittest.TestCase):
         self.assertEqual(results, [])
         self.assertEqual(saved.get("u1"), "You: ahoj")
 
+    def test_wait_for_chat_messages_ignores_composer_alone(self) -> None:
+        driver = MagicMock()
+        # First polls: no bubbles; must keep waiting (composer alone used to return).
+        driver.execute_script.side_effect = [
+            None,  # _dismiss_popups path may call scripts; keep simple
+            0,
+            0,
+            2,
+        ]
+        client = BadooClient(driver)
+        client._dismiss_popups = MagicMock()  # type: ignore[method-assign]
+        client._settle = MagicMock()  # type: ignore[method-assign]
+        client._poll_interval = MagicMock(return_value=0.0)  # type: ignore[method-assign]
+
+        # Only bubble-count scripts matter; stub dismiss internals.
+        counts = iter([0, 0, 2])
+
+        def _script(src: str, *args: object) -> object:
+            if "querySelectorAll" in src:
+                return next(counts)
+            return None
+
+        driver.execute_script.side_effect = _script
+        client._wait_for_chat_messages(timeout=1.0)
+        client._settle.assert_called()
+
     def test_bubble_direction_ignores_container_substring(self) -> None:
         driver = MagicMock()
         bubble = MagicMock()

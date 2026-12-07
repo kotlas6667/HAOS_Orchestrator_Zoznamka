@@ -6,7 +6,8 @@
 - Badoo → Discord: nové správy sa niekedy **stratili** — keď chat ešte nemal
   načítané bubliny / smer bol neznámy, poller to bral ako „naša správa“ a
   **natrvalo** zapísal nový preview do cache. Teraz sa cache posunie len pri
-  istom „out“ bubble; inak sa retryuje.
+  istom „out“ bubble; inak sa retryuje. `_wait_for_chat_messages` už nekončí
+  na samotnom composerí (ako Tinder — čaká na bubliny).
 - Detekcia smeru bublín: tokenizácia class (nie substring `in`/`out`), geometria
   voči chat panelu (nie `window.innerWidth`), filter vnorených DOM node.
 - Voice preview v inboxe (samotné `0:42`) sa už nevyprázdni time-stripom.
