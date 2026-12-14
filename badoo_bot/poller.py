@@ -122,6 +122,13 @@ async def poll_loop() -> None:
         for msg in messages:
             key = _message_key(msg)
             if key in seen:
+                # Discord already delivered earlier; commit may have failed — retry it
+                # so preview cache advances and we stop re-opening the same chat.
+                print(
+                    f"[badoo_bot] already notified Discord for "
+                    f"{msg.get('sender')}; ensuring preview commit"
+                )
+                await _commit_preview(msg)
                 continue
             seen.add(key)
             new_count += 1

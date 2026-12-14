@@ -65,5 +65,9 @@ Detail: [HAOS_LOGIN.md](HAOS_LOGIN.md)
 
 1. Over `poll_enabled=true` a `/health` (`logged_in`).
 2. `POST /debug/poll` — log by mal ukázať `preview_changes` / `new`.
-3. Ak boli správy **natrvalo** prepásnuté starším bugom (preview zapísané pri neznámej bubline), zmaž `/data/.conversation_previews.json` v Badoo add-one a reštartuj — bootstrap znova overí neprečítané a pošle ich do Discordu.
+   Ak vidíš `last bubble unknown (will retry)`, počkaj ďalší poll cyklus.
+   Ak `last bubble is ours` pri cudzej správe — pravdepodobne stará cache.
+3. Ak boli správy **natrvalo** prepásnuté (preview zapísané pri false „ours“ /
+   neznámej bubline), zmaž `/data/.conversation_previews.json` v Badoo add-one
+   a reštartuj — bootstrap znova overí neprečítané a pošle ich do Discordu.
 4. Manuálne: `POST /debug/push-discord` s `{"sender":"Meno"}`.

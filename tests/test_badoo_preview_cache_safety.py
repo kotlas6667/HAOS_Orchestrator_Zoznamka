@@ -120,13 +120,82 @@ class BadooPreviewCacheSafetyTests(unittest.TestCase):
         client = BadooClient(driver)
         self.assertEqual(client._bubble_direction(bubble), "in")
 
+    def test_unknown_newest_bubble_does_not_fall_back_to_older_out(self) -> None:
+        """Hydrating incoming bubble must not classify as 'ours' via older sent msg."""
+        driver = MagicMock()
+        client = BadooClient(driver)
+
+        older_out = MagicMock()
+        older_out.get_attribute.side_effect = lambda name: {
+            "data-qa-message-direction": "out",
+            "data-message-direction": "out",
+            "class": "",
+        }.get(name, "")
+
+        newest_unknown = MagicMock()
+        newest_unknown.get_attribute.side_effect = lambda name: {
+            "data-qa-message-direction": "",
+            "data-message-direction": "",
+            "class": "message-bubble",
+        }.get(name, "")
+
+        client._iter_chat_bubbles = MagicMock(  # type: ignore[method-assign]
+            return_value=[older_out, newest_unknown]
+        )
+        client._bubble_message_payload = MagicMock(  # type: ignore[method-assign]
+            side_effect=lambda b: (
+                {"type": "text", "text": "nova od nich"}
+                if b is newest_unknown
+                else {"type": "text", "text": "moja stara"}
+            )
+        )
+        # Geometry also unknown for newest (empty direction from _bubble_direction).
+        client._bubble_direction = MagicMock(  # type: ignore[method-assign]
+            side_effect=lambda b: "out" if b is older_out else ""
+        )
+
+        bubble, direction = client._last_directional_bubble()
+        self.assertIs(bubble, newest_unknown)
+        self.assertEqual(direction, "")
+        self.assertFalse(client._last_message_is_sent())
+        self.assertFalse(client._last_message_is_received())
+
+    def test_unknown_newest_does_not_advance_preview_as_ours(self) -> None:
+        driver = MagicMock()
+        client = BadooClient(driver)
+
+        client._navigate_to_inbox = MagicMock()  # type: ignore[method-assign]
+        client._load_preview_cache = MagicMock(  # type: ignore[method-assign]
+            return_value={"__meta__": {"bootstrapped": True}, "u1": "stara"}
+        )
+        client._list_conversations_scrolled = MagicMock(  # type: ignore[method-assign]
+            return_value=[{"match_id": "u1", "name": "Anna", "preview": "nova sprava"}]
+        )
+        client._open_conversation = MagicMock()  # type: ignore[method-assign]
+        # Newest bubble unknown while an older out exists — must retry, not advance.
+        client._last_message_is_sent = MagicMock(return_value=False)  # type: ignore[method-assign]
+        client._last_message_is_received = MagicMock(return_value=False)  # type: ignore[method-assign]
+        saved: dict = {}
+
+        def _save(cache: dict) -> None:
+            saved.clear()
+            saved.update(cache)
+
+        client._save_preview_cache = MagicMock(side_effect=_save)  # type: ignore[method-assign]
+
+        results = client.check_new_messages()
+        self.assertEqual(results, [])
+        self.assertEqual(saved.get("u1"), "stara")
+
 
 class BadooIncomingAudioWiringTests(unittest.TestCase):
     def test_badoo_incoming_endpoint_source_forwards_audio_fields(self) -> None:
         # Avoid importing app.main (pulls DiscordNotifier / full registry).
         from pathlib import Path
 
-        source = Path("/workspace/app/main.py").read_text(encoding="utf-8")
+        source = Path(__file__).resolve().parents[1].joinpath("app/main.py").read_text(
+            encoding="utf-8"
+        )
         # Locate the Badoo handler block specifically (Elite Date already had audio).
         start = source.index('async def badoo_incoming')
         end = source.index("\n@", start + 1) if "\n@" in source[start + 1 :] else len(source)

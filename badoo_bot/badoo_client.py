@@ -1014,12 +1014,29 @@ class BadooClient:
         return ""
 
     def _last_directional_bubble(self) -> tuple[Any | None, str]:
-        """Return the last bubble with a known in/out direction (skip junk nodes)."""
+        """Return the newest real chat bubble and its direction.
+
+        Never walk past a content/explicit bubble that still has unknown direction
+        to an older known bubble — that false "ours" path permanently advanced the
+        preview cache and dropped Discord notifies when a new incoming bubble was
+        still hydrating (no data-qa direction yet) after our previous sent message.
+        """
         bubbles = self._iter_chat_bubbles()
         for bubble in reversed(bubbles):
-            direction = self._bubble_direction(bubble)
-            if direction in {"in", "out"}:
-                return bubble, direction
+            try:
+                explicit = (
+                    bubble.get_attribute("data-qa-message-direction")
+                    or bubble.get_attribute("data-message-direction")
+                    or ""
+                ).strip()
+            except Exception:  # noqa: BLE001
+                explicit = ""
+            payload = self._bubble_message_payload(bubble)
+            has_content = bool(str(payload.get("text") or "").strip()) or payload.get("type") == "audio"
+            if not has_content and not explicit:
+                # Pure junk / date separators matched by broad CSS — skip.
+                continue
+            return bubble, self._bubble_direction(bubble)
         return None, ""
 
     def _last_message_is_received(self) -> bool:
