@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.42] / Badoo [1.1.12] - 2026-12-14
+
+### Fixed
+- Badoo → Discord: `_last_directional_bubble` pri novej prichádzajúcej bubline
+  **bez ešte hydratovaného smeru** skákalo na staršiu „out“ správu a poller
+  to bral ako „naša“ — preview cache sa posunula a Discord notifikácia
+  **natrvalo vypadla**. Teraz sa berie najnovšia obsahová bublina; neznámy
+  smer = retry (cache ostáva).
+- Poller: ak Discord už prebehlo (`seen`), ale `commit_preview` zlyhalo,
+  ďalší cyklus preview znova commitne (neskáče ticho).
+
 ## [1.2.41] / Badoo [1.1.11] - 2026-12-07
 
 ### Fixed
